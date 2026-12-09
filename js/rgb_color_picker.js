@@ -1,5 +1,6 @@
 // Use absolute import so it works regardless of extension folder depth
 import { app } from "/scripts/app.js";
+import { trackOverlay, untrackOverlay } from "./overlay_tracker.js";
 
 /*
   RGB Color Picker extension for ComfyUI
@@ -98,9 +99,8 @@ function createContainer() {
     container.appendChild(alphaBar);
     preview.appendChild(swatch);
     container.appendChild(preview);
-    const canvas = app.canvas?.canvas;
-    const canvasContainer = canvas?.parentElement || document.body;
-    canvasContainer.appendChild(container);
+    // Not added to the document here: overlay_tracker.js mounts it once the node
+    // is actually part of a graph (and removes it again when the node is).
     return { container, wheel, alphaBar, preview, swatch };
 }
 
@@ -244,25 +244,17 @@ function drawAlphaBar(canvas, r, g, b, a) {
 
 // (legacy) drawSVSquare no longer used
 
-// Position DOM overlay using the same formula proven in TJ_LogiCalc HTMLViewer:
-// (nodePos + ds.offset) * ds.scale + canvasRect.{left,top}
-function positionContainer(node, ctx, cont) {
-    const ds = app.canvas?.ds; // {scale, offset}
-    const canvas = app.canvas?.canvas;
-    if (!ds || !canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const scale = ds.scale || 1;
-    const [offX, offY] = ds.offset || [0, 0];
+// Positioning of the DOM overlay lives in overlay_tracker.js. It runs every
+// animation frame instead of from onDrawForeground, because LiteGraph does not
+// draw nodes that are off screen / collapsed / in another graph, which used to
+// leave the picker frozen at the edge of the screen.
+const PICKER_GAP = 12; // vertical gap between node and picker
 
-    const nodeX = (node.pos[0] + offX) * scale + rect.left;
-    const nodeY = (node.pos[1] + offY) * scale + rect.top;
-    const gap = 12; // vertical gap
-    const x = nodeX; // align horizontally with node
-    const y = nodeY + node.size[1] * scale + gap; // place below node
-
-    cont.style.left = `${x}px`;
-    cont.style.top = `${y}px`;
-    cont.style.transform = `scale(${scale})`;
+// Create the picker if needed and show it while the node is part of a graph
+function ensurePicker(node) {
+    const picker = attachPicker(node);
+    if (node.graph) trackOverlay(node, picker.container, { gap: PICKER_GAP });
+    return picker;
 }
 
 function attachPicker(node) {
@@ -390,8 +382,8 @@ function attachPicker(node) {
 
     const onRemoved = node.onRemoved;
     node.onRemoved = function() {
-        try { container.remove(); } catch {}
-        node.__rgb_picker__ = null;
+        // Keep the picker state so the node can be re-added; just take the UI down
+        untrackOverlay(node);
         return onRemoved?.apply(this, arguments);
     };
 
@@ -408,8 +400,17 @@ app.registerExtension({
         const onDrawForeground = nodeType.prototype.onDrawForeground;
         nodeType.prototype.onDrawForeground = function(ctx) {
             const r = onDrawForeground?.apply(this, arguments);
-            const picker = attachPicker(this);
-            positionContainer(this, ctx, picker.container);
+            ensurePicker(this); // fallback; positioning is handled by overlay_tracker.js
+            return r;
+        };
+
+        // Show the picker once the node is really in a graph. Nodes that are only
+        // instantiated temporarily (clone / copy) never get here, so they no longer
+        // leave an orphaned picker behind.
+        const onAdded = nodeType.prototype.onAdded;
+        nodeType.prototype.onAdded = function() {
+            const r = onAdded?.apply(this, arguments);
+            ensurePicker(this);
             return r;
         };
 
@@ -418,7 +419,7 @@ app.registerExtension({
         nodeType.prototype.onNodeCreated = function() {
             const r = onNodeCreated?.apply(this, arguments);
             console.log(`[${EXT_NAME}] nodeCreated id=${this.id}`);
-            attachPicker(this);
+            ensurePicker(this);
             return r;
         };
 
@@ -428,8 +429,8 @@ app.registerExtension({
             const r = onExecuted?.apply(this, arguments);
             if (!this.__rgb_picker__) {
                 console.log(`[${EXT_NAME}] onExecuted fallback attach id=${this.id}`);
-                attachPicker(this);
             }
+            ensurePicker(this);
             return r;
         };
     },

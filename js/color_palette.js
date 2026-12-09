@@ -1,6 +1,7 @@
 // ColorPalette extension for ComfyUI
 // Displays 16 color chips below the node based on selected preset
 import { app } from "/scripts/app.js";
+import { trackOverlay, untrackOverlay } from "./overlay_tracker.js";
 
 const EXT_NAME = "Comfy.TJnodes.ColorPalette";
 console.log(`[${EXT_NAME}] loading`);
@@ -28,32 +29,20 @@ function createChipsContainer() {
         chips.push(chip);
     }
     
-    const canvas = app.canvas?.canvas;
-    const canvasContainer = canvas?.parentElement || document.body;
-    canvasContainer.appendChild(container);
-    
+    // Not added to the document here: overlay_tracker.js mounts it once the node
+    // is actually part of a graph (and removes it again when the node is).
     return { container, chips };
 }
 
-function positionChips(node, container) {
-    const ds = app.canvas?.ds;
-    const canvas = app.canvas?.canvas;
-    if (!ds || !canvas) return;
-    
-    const rect = canvas.getBoundingClientRect();
-    const scale = ds.scale || 1;
-    const [offX, offY] = ds.offset || [0, 0];
-    
-    const nodeX = (node.pos[0] + offX) * scale + rect.left;
-    const nodeY = (node.pos[1] + offY) * scale + rect.top;
-    const gap = 8;
-    
-    const x = nodeX;
-    const y = nodeY + node.size[1] * scale + gap;
-    
-    container.style.left = `${x}px`;
-    container.style.top = `${y}px`;
-    container.style.transform = `scale(${scale})`;
+// Positioning lives in overlay_tracker.js (runs every animation frame, so the
+// chips are hidden instead of freezing on screen when the node is not drawn).
+const CHIPS_GAP = 8; // vertical gap between node and chips
+
+// Create the chips if needed and show them while the node is part of a graph
+function ensurePaletteUI(node) {
+    const ui = attachPaletteUI(node);
+    if (node.graph) trackOverlay(node, ui.container, { gap: CHIPS_GAP });
+    return ui;
 }
 
 function updateChips(node, chips) {
@@ -121,8 +110,7 @@ app.registerExtension({
         const onDrawForeground = nodeType.prototype.onDrawForeground;
         nodeType.prototype.onDrawForeground = function(ctx) {
             const r = onDrawForeground?.apply(this, arguments);
-            const ui = attachPaletteUI(this);
-            positionChips(this, ui.container);
+            const ui = ensurePaletteUI(this); // fallback; positioning is handled by overlay_tracker.js
             
             // custom の場合は custom_json を毎フレーム監視して即時更新
             const presetWidget = this.widgets?.find(w => w.name === 'preset');
@@ -149,7 +137,7 @@ app.registerExtension({
         const onNodeCreated = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function() {
             const r = onNodeCreated?.apply(this, arguments);
-            attachPaletteUI(this);
+            ensurePaletteUI(this);
             
             // widget 参照
             const presetWidget = this.widgets?.find(w => w.name === 'preset');
@@ -204,6 +192,16 @@ app.registerExtension({
             return r;
         };
         
+        // Show the chips once the node is really in a graph. Nodes that are only
+        // instantiated temporarily (clone / copy) never get here, so they no longer
+        // leave orphaned chips behind.
+        const onAdded = nodeType.prototype.onAdded;
+        nodeType.prototype.onAdded = function() {
+            const r = onAdded?.apply(this, arguments);
+            ensurePaletteUI(this);
+            return r;
+        };
+        
         const onExecuted = nodeType.prototype.onExecuted;
         nodeType.prototype.onExecuted = function(message) {
             const r = onExecuted?.apply(this, arguments);
@@ -238,10 +236,8 @@ app.registerExtension({
         const onRemoved = nodeType.prototype.onRemoved;
         nodeType.prototype.onRemoved = function() {
             const r = onRemoved?.apply(this, arguments);
-            if (this.__palette_ui__) {
-                try { this.__palette_ui__.container.remove(); } catch {}
-                this.__palette_ui__ = null;
-            }
+            // Keep the chip elements so the node can be re-added; just take the UI down
+            untrackOverlay(this);
             return r;
         };
     }
